@@ -1,0 +1,171 @@
+diff --git a/UndertaleModLib/Compiler/CompileGroup.cs b/UndertaleModLib/Compiler/CompileGroup.cs
+index 49973cb3..6df2af11 100644
+--- a/UndertaleModLib/Compiler/CompileGroup.cs
++++ b/UndertaleModLib/Compiler/CompileGroup.cs
+@@ -381,6 +381,20 @@ public sealed class CompileGroup
+         bool staticAnonymousNames = Data.IsVersionAtLeast(2024, 2);
+         bool childFunctionNameFix = Data.IsVersionAtLeast(2024, 4);
+ 
++        // Preserve the existing index-matched CODE/SCPT prefix. The runner uses
++        // these indices for function statics; entries after the prefix can have
++        // different indices (for example, object events have no SCPT record).
++        int alignedScriptCount = 0;
++        if (Data.IsVersionAtLeast(2024, 14) && Data.Scripts is not null)
++        {
++            while (alignedScriptCount < Data.Code.Count && alignedScriptCount < Data.Scripts.Count &&
++                   Data.Scripts[alignedScriptCount]?.Code == Data.Code[alignedScriptCount])
++            {
++                alignedScriptCount++;
++            }
++        }
++        UndertaleScript[] originalScripts = alignedScriptCount > 0 ? [.. Data.Scripts] : null;
++
+         // Mark this group as compiling
+         GlobalContext.CurrentCompileGroup = this;
+ 
+@@ -683,11 +697,10 @@ public sealed class CompileGroup
+                             existingCodeEntry = newCodeEntry = originalCodeEntries.RemainingOriginalEntries.Dequeue();
+ 
+                             // Try to take existing script, if available
+-                            if (_linkingScriptLookup.TryGetValue(originalEntryName, out List<UndertaleScript> scripts) &&
+-                                originalCodeEntries.EntriesUsed < scripts.Count)
++                            if (_linkingScriptLookup.TryGetValue(originalEntryName, out List<UndertaleScript> scripts))
+                             {
+-                                // Pair up with next script index
+-                                existingScript = newScript = scripts[originalCodeEntries.EntriesUsed];
++                                // Match by code identity. Duplicate names need not be in the same order.
++                                existingScript = newScript = scripts.Find(script => script.Code == existingCodeEntry);
+                             }
+ 
+                             // Try to take existing function, if available
+@@ -928,16 +941,19 @@ public sealed class CompileGroup
+                     // Remove all remaining code entries associated with the given name
+                     while (codeEntryNameGroup.RemainingOriginalEntries.TryDequeue(out UndertaleCode code))
+                     {
+-                        // Remove code entry
++                        int codeIndex = Data.Code.IndexOf(code);
++                        if (codeIndex >= 0 && codeIndex < alignedScriptCount)
++                        {
++                            alignedScriptCount--;
++                        }
+                         Data.Code.Remove(code);
+                         operation.CodeEntry.ChildEntries.Remove(code);
+ 
+-                        // Remove script at correct index, if possible
+                         if (_linkingScriptLookup.TryGetValue(name, out List<UndertaleScript> scripts) &&
+-                            codeEntryNameGroup.EntriesUsed < scripts.Count)
++                            scripts.Find(script => script.Code == code) is UndertaleScript removedScript)
+                         {
+-                            Data.Scripts.Remove(scripts[codeEntryNameGroup.EntriesUsed]);
+-                            scripts.RemoveAt(codeEntryNameGroup.EntriesUsed);
++                            Data.Scripts.Remove(removedScript);
++                            scripts.Remove(removedScript);
+                             if (scripts.Count == 0)
+                             {
+                                 _linkingScriptLookup.Remove(name);
+@@ -972,6 +988,7 @@ public sealed class CompileGroup
+                     childData.Script.IsConstructor = childData.FunctionEntry.IsConstructor;
+ 
+                     // Define code entry
++                    int codeIndex = -1;
+                     if (!childData.ExistingCode)
+                     {
+                         operation.CodeEntry.ChildEntries.Insert(childIndex, childData.Code);
+@@ -981,7 +998,8 @@ public sealed class CompileGroup
+                             rootCodeEntryIndex = Data.Code.IndexOf(operation.CodeEntry);
+                         }
+                         // TODO: this currently puts sub-functions below parent functions, but official behavior is the other way around
+-                        Data.Code.Insert(rootCodeEntryIndex + childIndex + 1, childData.Code);
++                        codeIndex = rootCodeEntryIndex + childIndex + 1;
++                        Data.Code.Insert(codeIndex, childData.Code);
+                     }
+ 
+                     // Define script
+@@ -995,7 +1013,15 @@ public sealed class CompileGroup
+                         {
+                             _linkingScriptLookup[childData.Name] = new() { childData.Script };
+                         }
+-                        Data.Scripts.Add(childData.Script);
++                        if (codeIndex >= 0 && rootCodeEntryIndex < alignedScriptCount && codeIndex <= alignedScriptCount)
++                        {
++                            Data.Scripts.Insert(codeIndex, childData.Script);
++                            alignedScriptCount++;
++                        }
++                        else
++                        {
++                            Data.Scripts.Add(childData.Script);
++                        }
+                     }
+ 
+                     // Define function
+@@ -1027,6 +1053,11 @@ public sealed class CompileGroup
+         // Unmark this group as compiling
+         GlobalContext.CurrentCompileGroup = null;
+ 
++        if (originalScripts is not null)
++        {
++            RelinkNumericScriptReferences(originalScripts);
++        }
++
+         // Clear queues
+         _queuedCodeReplacements?.Clear();
+ 
+@@ -1148,6 +1179,58 @@ public sealed class CompileGroup
+         _linkingLocalReferences = null;
+     }
+ 
++    private void RelinkNumericScriptReferences(UndertaleScript[] originalScripts)
++    {
++        // Symbolic function references are serialized by name/reference chain.
++        // Only raw script asset operands need to follow changes to SCPT indices.
++        Dictionary<UndertaleScript, int> indices = new(Data.Scripts.Count);
++        for (int i = 0; i < Data.Scripts.Count; i++)
++        {
++            if (Data.Scripts[i] is UndertaleScript script)
++            {
++                indices[script] = i;
++            }
++        }
++        int[] remap = new int[originalScripts.Length];
++        bool changed = false;
++        for (int i = 0; i < originalScripts.Length; i++)
++        {
++            int next = originalScripts[i] is UndertaleScript script && indices.TryGetValue(script, out int index) ? index : -1;
++            remap[i] = next;
++            changed |= next != i;
++        }
++        if (!changed)
++        {
++            return;
++        }
++        foreach (UndertaleCode code in Data.Code)
++        {
++            if (code is null || code.ParentEntry is not null)
++            {
++                continue;
++            }
++            foreach (UndertaleInstruction instruction in code.Instructions)
++            {
++                if (instruction.Kind != UndertaleInstruction.Opcode.Break || instruction.ValueFunction is not null ||
++                    (IGMInstruction.ExtendedOpcode)instruction.ExtendedKind != IGMInstruction.ExtendedOpcode.PushReference)
++                {
++                    continue;
++                }
++                IGMInstruction asset = instruction;
++                int old = asset.AssetReferenceId;
++                if (asset.GetAssetReferenceType(GlobalContext) != AssetType.Script || old >= remap.Length || remap[old] == old)
++                {
++                    continue;
++                }
++                if (remap[old] < 0)
++                {
++                    throw new InvalidOperationException($"Code {code.Name?.Content} still references removed script asset {old}.");
++                }
++                instruction.IntArgument = (instruction.IntArgument & unchecked((int)0xFF000000)) | remap[old];
++            }
++        }
++    }
++
+     /// <summary>
+     /// Guesses the type of a script from a code entry's name.
+     /// </summary>

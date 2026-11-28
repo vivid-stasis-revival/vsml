@@ -11,6 +11,26 @@
 - The origin author of this tool wasn't me, it just temporarily maintained by me.
 - This tool used parts codes of [Underanalyzer](https://github.com/UnderminersTeam/Underanalyzer) and [UndertaleModTool](https://github.com/UnderminersTeam/UndertaleModTool), please support them as well!
 
+## Build with the child script index fix
+
+Initialize the submodules. Apply the VSML patch before you build:
+
+```sh
+git submodule update --init --recursive
+sh patches/apply.sh
+dotnet build vividstasisModLoader -c Release
+```
+
+VSML stores this patch in `patches/undertale-mod-tool-child-script-indices.patch`. The patch changes the local UndertaleModTool source without changing the submodule commit.
+The patch keeps the matching prefix of the `CODE` and `SCPT` tables intact during child function imports on GameMaker 2024.14 and later.
+It does not rewrite the game’s tween library. If you update the submodule, apply the patch again. Run the regression test after the update.
+
+Run the regression test with an unmodified vivid/stasis 6.2.2.2 data file:
+
+```sh
+dotnet run --project tests/ScriptIndices -c Release -- /path/to/stock/data.win
+```
+
 ## 使用说明
 
 对于 /excel 中的每个 *.xlsx：A 列必须是原文，B 列必须是修改后的文本。
