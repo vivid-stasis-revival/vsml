@@ -11,26 +11,29 @@ namespace vividstasisModLoader;
 public class CodePatcher(UndertaleData data, string modDir)
 {
     private readonly string _patchFilePath = Path.Combine(modDir, "codepatches.json");
+    private readonly string _finalPatchFilePath = Path.Combine(modDir, "codepatches.final.json");
     private readonly string _codeReplacePath = Path.Combine(modDir, "codes");
     private readonly string _codePatchesPath = Path.Combine(modDir, "codepatches");
-    private List<CodePatch>? _patches = [];
-    private GlobalDecompileContext _globalDecompileContext;
-    private Dictionary<string, string> _cachedCodes = [];
-    private HashSet<string> _replacedEntries = [];
+    private GlobalDecompileContext? _globalDecompileContext;
+    private readonly HashSet<string> _replacedEntries = [];
 
     const string objectPrefix = "gml_Object_";
 
-    
     public int GetCodeFileCount()
     {
         int count = 0;
         if (Directory.Exists(_codeReplacePath))
             count += Directory.GetFiles(_codeReplacePath, "*.gml").Length;
         if (File.Exists(_patchFilePath))
-            count += 1; // codepatches.json counts as one code patch set
+            count++;
+        if (HasFinalPatches())
+            count++;
         return count;
     }
-public bool Exist()
+
+    public bool HasFinalPatches() => File.Exists(_finalPatchFilePath);
+
+    public bool Exist()
     {
         return Directory.Exists(_codeReplacePath) || File.Exists(_patchFilePath);
     }
@@ -188,35 +191,65 @@ public bool Exist()
                 }
             }
         }
-        if (!File.Exists(_patchFilePath)) return;
-        CodeImportGroup group = new(data) { AutoCreateAssets = true };
-        _globalDecompileContext = new GlobalDecompileContext(data);
-        using var patchDocument = JsonDocument.Parse(File.ReadAllText(_patchFilePath));
-        _patches = new List<CodePatch>();
-        foreach (var element in patchDocument.RootElement.EnumerateArray())
+        ApplyPatchFile(_patchFilePath, final: false);
+    }
+
+    public void ExecuteFinal() => ApplyPatchFile(_finalPatchFilePath, final: true);
+
+    private void ApplyPatchFile(string path, bool final)
+    {
+        if (!File.Exists(path)) return;
+
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        var patches = new List<CodePatch>();
+        foreach (var element in document.RootElement.EnumerateArray())
         {
-            _patches.Add(new CodePatch
+            var entry = ReadString(element, "Entry");
+            int? expected = null;
+            if (element.TryGetProperty("ExpectedMatches", out var value))
             {
-                Entry = ReadString(element, "Entry"),
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var count) || count < 0)
+                    throw new InvalidDataException($"{path}: {entry}: ExpectedMatches must be a non-negative integer.");
+                expected = count;
+            }
+
+            patches.Add(new CodePatch
+            {
+                Entry = entry,
                 Type = (PatchType)ReadInt(element, "Type"),
                 Find = ReadString(element, "Find"),
                 Value = ReadString(element, "Value"),
                 ExternalFile = ReadString(element, "ExternalFile"),
-                Function = ReadString(element, "Function")
+                Function = ReadString(element, "Function"),
+                ExpectedMatches = expected
             });
         }
-        if (_patches == null) return;
-        foreach (var patch in _patches)
+
+        // A skipped manifest would also silently skip any later assertions.
+        bool strict = final || patches.Any(p => p.ExpectedMatches.HasValue);
+        var group = new CodeImportGroup(data) { AutoCreateAssets = true };
+        _globalDecompileContext = new GlobalDecompileContext(data);
+        var cachedCodes = new Dictionary<string, string>();
+        foreach (var patch in patches)
         {
             var code = data.Code.ByName(patch.Entry);
-            if (code is null) {
-                ConsoleOutput.PrintWarning($"条目 {patch.Entry} 不存在。", $"Entry {patch.Entry} doesn't exist.");
-                return; }
-                
-            if (!_cachedCodes.TryGetValue(patch.Entry, out string text))
+            if (code is null)
             {
-                text = GetDecompiledText(code);
-                _cachedCodes[patch.Entry] = text;
+                if (strict)
+                    throw new InvalidDataException($"{path}: Code entry '{patch.Entry}' does not exist.");
+                ConsoleOutput.PrintWarning($"条目 {patch.Entry} 不存在。", $"Entry {patch.Entry} doesn't exist.");
+                return;
+            }
+
+            if (!cachedCodes.TryGetValue(patch.Entry, out var text))
+                text = GetDecompiledText(code, strict ? path : null);
+
+            if (patch.ExpectedMatches is int expected)
+            {
+                // ReplaceOnce still asserts the total number of candidates before the edit.
+                int actual = CountMatches(text, patch, path);
+                if (actual != expected)
+                    throw new InvalidDataException($"{path}: {patch.Entry}: expected {expected} matches, found {actual}.");
             }
 
             if (!string.IsNullOrEmpty(patch.ExternalFile))
@@ -233,49 +266,73 @@ public bool Exist()
                     text = text.ReplaceFirst(patch.Find, patch.Value);
                     break;
                 case PatchType.InsertBefore:
-                    if (string.IsNullOrEmpty(patch.Function))
-                    {
-                        text = patch.Value + text;
-                    }
-                    else
-                    {
-                        text = InsertCode(text, patch.Function, patch.Type, patch.Value);
-                    }
-                    break;
                 case PatchType.InsertAfter:
                     if (string.IsNullOrEmpty(patch.Function))
                     {
-                        text += patch.Value;
+                        text = patch.Type == PatchType.InsertBefore ? patch.Value + text : text + patch.Value;
                     }
                     else
                     {
-                        text = InsertCode(text, patch.Function, patch.Type, patch.Value);
+                        var updated = InsertCode(text, patch.Function, patch.Type, patch.Value);
+                        if (patch.ExpectedMatches > 0 && updated == text)
+                            throw new InvalidDataException($"{path}: {patch.Entry}: Cannot locate the body of '{patch.Function}'.");
+                        text = updated;
                     }
                     break;
+                default:
+                    if (strict)
+                        throw new InvalidDataException($"{path}: {patch.Entry}: Unknown patch type {(int)patch.Type}.");
+                    break;
             }
-            _cachedCodes[patch.Entry] = text;
+            cachedCodes[patch.Entry] = text;
             group.QueueReplace(patch.Entry, text);
             _replacedEntries.Add(patch.Entry);
         }
 
-        var result = group.Import();
+        var result = group.Import(throwOnFailedCompile: false);
         if (!result.Successful)
-        {
-            ConsoleOutput.PrintError("代码导入失败。", "Code import unsuccessful.");
-            ConsoleOutput.PrintError(result.PrintAllErrors(false), result.PrintAllErrors(false));
-        }
+            throw new InvalidDataException($"{path}: {result.PrintAllErrors(codeEntryNames: true)}");
     }
 
-    public string GetDecompiledText(UndertaleCode code)
+    private static int CountMatches(string text, CodePatch patch, string path)
+    {
+        if (patch.Type is PatchType.InsertBefore or PatchType.InsertAfter)
+        {
+            if (string.IsNullOrEmpty(patch.Function)) return 1;
+            return Regex.Matches(text, FunctionPattern(patch.Function)).Count;
+        }
+
+        if (patch.Find.Length == 0)
+            throw new InvalidDataException($"{path}: {patch.Entry}: ExpectedMatches requires a non-empty Find.");
+
+        int count = 0;
+        int start = 0;
+        int index;
+        while ((index = text.IndexOf(patch.Find, start, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            start = index + patch.Find.Length;
+        }
+        return count;
+    }
+
+    public string GetDecompiledText(UndertaleCode code, string? strictPath = null)
     {
         if (code.ParentEntry is not null)
+        {
+            if (strictPath != null)
+                throw new InvalidDataException($"{strictPath}: {code.Name.Content}: Target parent entry '{code.ParentEntry.Name.Content}' instead.");
             return $"// This code entry is a reference to an anonymous function within \"{code.ParentEntry.Name.Content}\", decompile that instead.";
+        }
         try
         {
+            _globalDecompileContext ??= new GlobalDecompileContext(data);
             return new DecompileContext(_globalDecompileContext, code).DecompileToString();
         }
         catch (Exception e)
         {
+            if (strictPath != null)
+                throw new InvalidDataException($"{strictPath}: Cannot decompile {code.Name.Content}: {e.Message}", e);
             return "/*\nDECOMPILER FAILED!\n\n" + e + "\n*/";
         }
     }
@@ -299,15 +356,18 @@ public bool Exist()
         }
     }
 
+    private static string FunctionPattern(string functionName)
+    {
+        string namePattern = Regex.Escape(functionName).Replace(@"\.", @"[\.:]");
+        return $@"\bfunction\s+{namePattern}\s*\(";
+    }
+
     private static bool TryFindFunctionBounds(string gmlCode, string functionName, out int openingBraceIndex, out int closingBraceIndex)
     {
         openingBraceIndex = -1;
         closingBraceIndex = -1;
 
-        // 处理带命名空间的函数名 (如: object_name.event_name)
-        string namePattern = Regex.Escape(functionName).Replace(@"\.", @"[\.:]");
-
-        var functionMatch = Regex.Match(gmlCode, $@"\bfunction\s+{namePattern}\s*\(", RegexOptions.Singleline);
+        var functionMatch = Regex.Match(gmlCode, FunctionPattern(functionName));
         if (!functionMatch.Success)
         {
             return false;
@@ -566,12 +626,13 @@ public bool Exist()
 }
 public class CodePatch
 {
-    public string Entry { get; set; }
+    public string Entry { get; set; } = string.Empty;
     public PatchType Type { get; set; }
-    public string Find { get; set; }
-    public string Value { get; set; }
-    public string ExternalFile { get; set; }
-    public string Function { get; set; }
+    public string Find { get; set; } = string.Empty;
+    public string Value { get; set; } = string.Empty;
+    public string ExternalFile { get; set; } = string.Empty;
+    public string Function { get; set; } = string.Empty;
+    public int? ExpectedMatches { get; set; }
 }
 public enum PatchType
 {

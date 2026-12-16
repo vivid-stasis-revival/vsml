@@ -44,10 +44,19 @@ dotnet run --project tests/ScriptIndices -c Release -- /path/to/stock/data.win
 4. Type：
         0：将找到的所有字符串都替换为 Value。
         1：将找到的第一个字符串替换为 Value。
-        2：在 Function 前插入 Value；当 Function 为空时，Value 会插入到该 Entry 末尾。
-        3：在 Function 后插入 Value；当 Function 为空时，Value 会插入到该 Entry 开头。
+        2：在函数体开头插入 Value。Function 为空时，在 Entry 开头插入。
+        3：在函数体末尾插入 Value。Function 为空时，在 Entry 末尾插入。
 5. Function：目标函数名称，仅在 Type 为 2 或 3 时使用。
 6. ExternalFile：/codepatches 中的文件名；若指定该项，则会忽略 Value。
+7. ExpectedMatches（可选）：本次修改前必须匹配的次数，取非负整数。
+
+所有模组完成常规修补后，VSML 按原模组顺序依次应用各模组根目录的 `codepatches.final.json`。
+最终补丁能看到此前所有修补的结果。两种清单使用相同的字段和 `codepatches/` 目录。最终阶段不会再次导入 `codes/`，模组也可以只有最终补丁。
+
+VSML 按清单顺序在当前代码中统计匹配次数。类型 0 和 1 都统计所有区分大小写、互不重叠的 `Find`，但类型 1 只替换第一处。
+类型 2 和 3 统计匹配的函数声明。省略 `Function` 时，整个条目算一个目标。
+匹配次数不符时，VSML 在写入游戏文件前停止。若不指定 `ExpectedMatches`，找不到匹配文本不会中止修补。
+最终清单和含断言的清单遇到条目缺失或反编译失败时也会停止。`--dry-run` 只报告清单，不执行断言。
 
 ## Use Guide
 
@@ -62,10 +71,47 @@ For codepatches.json:
 4. Type:
         0: Replace all found strings with Value.
         1: Replace the first found string with Value.
-        2: Insert Value before Function; when Function is empty, Value will be inserted at the end of the entry.
-        3: Insert Value after Function; when Function is empty, Value will be inserted at the beginning of the entry.
+        2: Insert Value at the start of the function body. Without Function, insert it at the start of the entry.
+        3: Insert Value at the end of the function body. Without Function, insert it at the end of the entry.
 5. Function: name of the target function, only used when Type is 2 or 3.
-6. ExternalFile: name of the file in /codepatches; if this is specified, Value will be ignored.
+6. ExternalFile: file name in `codepatches/`. This file takes precedence over Value.
+7. ExpectedMatches (optional): the required number of matches before this edit. Use a non-negative integer.
 
-Please note: the program patches strings before patching codes.
-So if you patched strings with *.xlsx, you should change the "Find" value to the modified text.
+### Final code patches and match counts
+
+Use `codepatches.final.json` in the mod root to edit code after all mods finish their ordinary patches.
+VSML uses the same mod order for both passes. Each final manifest sees the results of earlier final manifests.
+Both manifests use the same JSON fields and the same `codepatches/` directory for `ExternalFile`.
+The final pass does not import `codes/` again. A mod can contain only a final manifest.
+
+VSML counts matches in the current text. This text includes earlier edits in the same manifest.
+
+- Types 0 and 1 count all non-overlapping, case-sensitive occurrences of `Find`. Type 1 still replaces only the first.
+- Types 2 and 3 count matching function declarations. Without `Function`, the entry itself counts as one target.
+- Without `ExpectedMatches`, a missing text match does not stop the build.
+
+For example, this patch requires exactly one matching call:
+
+```json
+[
+  {
+    "Entry": "gml_Object_obj_note_rendering_Step_0",
+    "Type": 1,
+    "Find": "input_lane_check_pressed(lane.input)",
+    "Value": "replay_input_pressed(i)",
+    "ExpectedMatches": 1
+  }
+]
+```
+
+A count mismatch stops the build before VSML writes the game file.
+Final manifests and manifests with assertions also stop on missing code entries or decompilation errors.
+`--dry-run` reports the manifests without applying the patches or evaluating match counts.
+
+Run the in-memory regression test without a game file:
+
+```sh
+dotnet run --project tests/CodePatches -c Release
+```
+
+VSML patches strings before code. If an Excel file changes a string, use the new text in `Find`.
