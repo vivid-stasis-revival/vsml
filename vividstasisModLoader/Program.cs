@@ -110,7 +110,7 @@ void PrintHelp()
     Console.WriteLine("  VSML-Cross --data <path> --overwrite");
     Console.WriteLine();
     Console.WriteLine("Input path:");
-    Console.WriteLine("  data.win, game.droid, or game.ios");
+    Console.WriteLine("  Any GameMaker data file (data.win, game.droid, game.ios, or a renamed copy).");
     Console.WriteLine();
     Console.WriteLine("Output:");
     Console.WriteLine("  Default: <input-directory>/data/game-YYYYMMDDHHMMSS.win");
@@ -157,16 +157,10 @@ string ResolveOutputPath(string inputPath, bool overwrite)
     return outputPath;
 }
 
+// 校验输入文件：只检查文件是否存在，不限制文件名、也不预先嗅探格式。
+// data.win 常被改名（备份副本、模组分发包、多平台导出名），文件本身的问题交给 UndertaleModLib 报。
 void ValidateInputPath(string inputPath)
 {
-    var fileName = Path.GetFileName(inputPath);
-    if (!fileName.Equals("data.win", StringComparison.OrdinalIgnoreCase)
-        && !fileName.Equals("game.droid", StringComparison.OrdinalIgnoreCase)
-        && !fileName.Equals("game.ios", StringComparison.OrdinalIgnoreCase))
-    {
-        throw new ArgumentException("--data must point to data.win, game.droid, or game.ios.");
-    }
-
     if (!File.Exists(inputPath))
     {
         throw new FileNotFoundException($"Input data file was not found: {inputPath}", inputPath);
@@ -600,7 +594,8 @@ void PatchMods(UndertaleData data, string gamePath, string[] modDirs, bool dryRu
             || audioReplacer.Exist()
             || shaderReplacer.Exist()
             || objectPatcher.Exist()
-            || codePatcher.Exist();
+            || codePatcher.Exist()
+            || codePatcher.HasFinalPatches();
 
         // 当该模组目录中没有任何可识别的修补资源时，给出统一警告并跳过。
         if (!hasAnyPatchResource)
@@ -709,6 +704,21 @@ void PatchMods(UndertaleData data, string gamePath, string[] modDirs, bool dryRu
             "Codes patched.",
             codePatcher.Execute
         );
+    }
+
+    // 所有常规补丁完成后，按同一模组顺序处理最终补丁。
+    foreach (var modDir in modDirs)
+    {
+        var patcher = new CodePatcher(data, modDir);
+        if (!patcher.HasFinalPatches()) continue;
+
+        PrintSection($"最终代码补丁：{modDir}", $"Final code patches: {modDir}");
+        if (dryRun)
+        {
+            PrintInfo("[dry-run] 将应用 codepatches.final.json。", "[dry-run] Would apply codepatches.final.json.");
+            continue;
+        }
+        patcher.ExecuteFinal();
     }
 }
 
@@ -875,7 +885,7 @@ UndertaleData ReadDataFile(FileInfo dataFile)
 }
 
 // 将修补后的 UndertaleData 写回 data.win。
-void SaveDataFile(FileInfo dataFile, UndertaleData data, bool dryRun)
+void SaveDataFile(FileInfo dataFile, UndertaleData data, bool dryRun, bool overwrite)
 {
     if (dryRun)
     {
@@ -883,15 +893,9 @@ void SaveDataFile(FileInfo dataFile, UndertaleData data, bool dryRun)
         return;
     }
 
-    try
-    {
-        using var fs = new FileStream(dataFile.FullName, FileMode.Create, FileAccess.Write, FileShare.None);
-        UndertaleIO.Write(fs, data);
-    }
-    catch (Exception e)
-    {
-        PrintError($"保存 data.win 失败：{e.Message}", $"Failed to save data.win: {e.Message}");
-    }
+    var mode = overwrite ? FileMode.Create : FileMode.CreateNew;
+    using var fs = new FileStream(dataFile.FullName, mode, FileAccess.Write, FileShare.None);
+    UndertaleIO.Write(fs, data);
 }
 
 // 持久化当前配置到 config.json。
@@ -954,12 +958,7 @@ void Run(string[] inputArgs)
         PrintWarning("已启用 dry-run 模式：不会写入文件。", "Dry-run mode enabled: no files will be written.");
     }
 
-    if (!overwrite && !dryRun)
-    {
-        File.Copy(inputPath, outputPath, false);
-    }
-
-    var dataFileInfo = new FileInfo(overwrite ? inputPath : outputPath);
+    var dataFileInfo = new FileInfo(outputPath);
     PrintSection("读取并修补数据", "Read and patch data");
     var data = ReadDataFile(new FileInfo(inputPath));
     var modDirs = GetModDirectories(modsPath, dryRun);
@@ -979,7 +978,7 @@ void Run(string[] inputArgs)
         ?? throw new InvalidOperationException("The output file has no parent directory.");
     PatchMods(data, dataDirectory, modDirs, dryRun);
     PrintStep("正在保存数据文件...", "Saving data file...");
-    SaveDataFile(dataFileInfo, data, dryRun);
+    SaveDataFile(dataFileInfo, data, dryRun, overwrite);
     PrintSuccess("修补流程完成。", "Patch flow completed.");
 }
 
